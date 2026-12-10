@@ -4,6 +4,9 @@ blueprint:
     Turn on lights and/or switches when motion is detected.  
     Optionally require that at least one lux sensor reports low light.  
     Turn them off after a delay once all motion sensors report no motion.
+    Optionally the colour temperature follows the day/night brightness within
+    a configurable band: the lowest brightness gives the warmest temperature
+    (minimum kelvin), full brightness gives the coolest (maximum kelvin).
   domain: automation
   input:
     motion_sensors:
@@ -42,6 +45,40 @@ blueprint:
         entity:
           domain: light
           multiple: true
+
+    adjust_color_temp:
+      name: Adjust colour temperature with brightness
+      description: >
+        Set the colour temperature based on the brightness, scaled linearly
+        between the minimum (at 1% brightness) and maximum (at 100% brightness)
+        colour temperature below.
+      default: false
+      selector:
+        boolean:
+
+    min_color_temp:
+      name: Minimum colour temperature (warmest)
+      description: Colour temperature used at the lowest brightness
+      default: 2200
+      selector:
+        number:
+          min: 1500
+          max: 6500
+          step: 100
+          unit_of_measurement: K
+          mode: slider
+
+    max_color_temp:
+      name: Maximum colour temperature (coolest)
+      description: Colour temperature used at full brightness
+      default: 4000
+      selector:
+        number:
+          min: 1500
+          max: 6500
+          step: 100
+          unit_of_measurement: K
+          mode: slider
 
     target_switches:
       name: Switches (optional)
@@ -100,6 +137,20 @@ variables:
   lux_threshold: !input lux_threshold
   night_brightness: !input night_brightness
   day_brightness: !input day_brightness
+  brightness: >
+    {% if is_state('schedule.dim_lights', 'on') %}
+      {{ night_brightness }}
+    {% else %}
+      {{ day_brightness }}
+    {% endif %}
+  adjust_color_temp: !input adjust_color_temp
+  min_color_temp: !input min_color_temp
+  max_color_temp: !input max_color_temp
+  color_temp_kelvin: >
+    {% set lo = [min_color_temp, max_color_temp] | min | float %}
+    {% set hi = [min_color_temp, max_color_temp] | max | float %}
+    {% set b = [[brightness | float, 1] | max, 100] | min %}
+    {{ (lo + (hi - lo) * (b - 1) / 99) | round(0) | int }}
 
 action:
   - choose:
@@ -118,16 +169,22 @@ action:
                 {{ numeric | min < lux_threshold }}
               {% endif %}
         sequence:
-          - service: light.turn_on
-            target:
-              entity_id: !input target_lights
-            data:
-              brightness_pct: >
-                {% if is_state('schedule.dim_lights', 'on') %}
-                  {{ night_brightness }}
-                {% else %}
-                  {{ day_brightness }}
-                {% endif %}
+          - if:
+              - condition: template
+                value_template: "{{ adjust_color_temp }}"
+            then:
+              - service: light.turn_on
+                target:
+                  entity_id: !input target_lights
+                data:
+                  brightness_pct: "{{ brightness }}"
+                  color_temp_kelvin: "{{ color_temp_kelvin }}"
+            else:
+              - service: light.turn_on
+                target:
+                  entity_id: !input target_lights
+                data:
+                  brightness_pct: "{{ brightness }}"
           - service: switch.turn_on
             target:
               entity_id: !input target_switches
