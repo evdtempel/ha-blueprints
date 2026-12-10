@@ -4,7 +4,9 @@ blueprint:
     Turn on lights and/or switches when motion is detected.  
     Optionally require that at least one lux sensor reports low light.  
     Turn them off after a delay once all motion sensors report no motion.
-    Optionally the colour temperature follows the day/night brightness within
+    Brightness fades gradually from the day level to the night level over a
+    configurable evening window, and back over a morning window.
+    Optionally the colour temperature follows the brightness within
     a configurable band: the lowest brightness gives the warmest temperature
     (minimum kelvin), full brightness gives the coolest (maximum kelvin).
   domain: automation
@@ -68,18 +70,47 @@ blueprint:
           unit_of_measurement: '%'
           mode: slider
 
-    night_mode_entity:
-      name: Night mode entity
-      description: >
-        Schedule, input boolean or binary sensor that is "on" during the night.
-        While it is on, the night brightness is used; otherwise the day brightness.
-      default: schedule.dim_lights
+    evening_start:
+      name: Evening transition start
+      description: Time at which brightness starts fading from day to night level
+      default: "19:00:00"
       selector:
-        entity:
-          domain:
-            - schedule
-            - input_boolean
-            - binary_sensor
+        time:
+
+    evening_duration:
+      name: Evening transition duration
+      description: >
+        How long the fade from day to night brightness takes.
+        0 switches at the start time.
+      default: 3
+      selector:
+        number:
+          min: 0
+          max: 8
+          step: 0.5
+          unit_of_measurement: hours
+          mode: slider
+
+    morning_start:
+      name: Morning transition start
+      description: Time at which brightness starts fading from night to day level
+      default: "06:00:00"
+      selector:
+        time:
+
+    morning_duration:
+      name: Morning transition duration
+      description: >
+        How long the fade from night to day brightness takes.
+        0 switches at the start time.
+      default: 2
+      selector:
+        number:
+          min: 0
+          max: 8
+          step: 0.5
+          unit_of_measurement: hours
+          mode: slider
 
     adjust_color_temp:
       name: Adjust colour temperature with brightness
@@ -154,13 +185,34 @@ variables:
   target_switches: !input target_switches
   night_brightness: !input night_brightness
   day_brightness: !input day_brightness
-  night_mode_entity: !input night_mode_entity
+  evening_start: !input evening_start
+  evening_duration: !input evening_duration
+  morning_start: !input morning_start
+  morning_duration: !input morning_duration
+  # Brightness for the current time of day: fades day -> night during the
+  # evening window and night -> day during the morning window (handles
+  # windows that cross midnight).
   brightness: >
-    {% if night_mode_entity and is_state(night_mode_entity, 'on') %}
-      {{ night_brightness }}
+    {% set n = now() %}
+    {% set m = n.hour * 60 + n.minute + n.second / 60 %}
+    {% set es = (evening_start ~ ':0').split(':') %}
+    {% set ms = (morning_start ~ ':0').split(':') %}
+    {% set since_e = (m - (es[0] | int * 60 + es[1] | int)) % 1440 %}
+    {% set since_m = (m - (ms[0] | int * 60 + ms[1] | int)) % 1440 %}
+    {% set e_len = evening_duration | float * 60 %}
+    {% set m_len = morning_duration | float * 60 %}
+    {% set day = day_brightness | float %}
+    {% set night = night_brightness | float %}
+    {% if since_e < e_len %}
+      {% set b = day + (night - day) * since_e / e_len %}
+    {% elif since_m < m_len %}
+      {% set b = night + (day - night) * since_m / m_len %}
+    {% elif since_e < since_m %}
+      {% set b = night %}
     {% else %}
-      {{ day_brightness }}
+      {% set b = day %}
     {% endif %}
+    {{ b | round(0) | int }}
   adjust_color_temp: !input adjust_color_temp
   min_color_temp: !input min_color_temp
   max_color_temp: !input max_color_temp
