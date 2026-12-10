@@ -46,6 +46,41 @@ blueprint:
           domain: light
           multiple: true
 
+    day_brightness:
+      name: Day brightness
+      description: Brightness percentage for lights during the day
+      default: 90
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: '%'
+          mode: slider
+
+    night_brightness:
+      name: Night brightness
+      description: Brightness percentage for lights during the night
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: '%'
+          mode: slider
+
+    night_mode_entity:
+      name: Night mode entity
+      description: >
+        Schedule, input boolean or binary sensor that is "on" during the night.
+        While it is on, the night brightness is used; otherwise the day brightness.
+      default: schedule.dim_lights
+      selector:
+        entity:
+          domain:
+            - schedule
+            - input_boolean
+            - binary_sensor
+
     adjust_color_temp:
       name: Adjust colour temperature with brightness
       description: >
@@ -100,45 +135,28 @@ blueprint:
           unit_of_measurement: seconds
           mode: slider
 
-    day_brightness:
-      name: Day brightness
-      description: Brightness percentage for lights during the day
-      default: 90
-      selector:
-        number:
-          min: 1
-          max: 100
-          unit_of_measurement: '%'
-          mode: slider
-
-    night_brightness:
-      name: Night brightness
-      description: Brightness percentage for lights during the night
-      default: 10
-      selector:
-        number:
-          min: 1
-          max: 100
-          unit_of_measurement: '%'
-          mode: slider
-
 mode: restart
 
 trigger:
   - platform: state
     entity_id: !input motion_sensors
     to: "on"
+    id: motion_on
   - platform: state
     entity_id: !input motion_sensors
     to: "off"
+    id: motion_off
 
 variables:
   lux_sensors: !input lux_sensors
   lux_threshold: !input lux_threshold
+  target_lights: !input target_lights
+  target_switches: !input target_switches
   night_brightness: !input night_brightness
   day_brightness: !input day_brightness
+  night_mode_entity: !input night_mode_entity
   brightness: >
-    {% if is_state('schedule.dim_lights', 'on') %}
+    {% if night_mode_entity and is_state(night_mode_entity, 'on') %}
       {{ night_brightness }}
     {% else %}
       {{ day_brightness }}
@@ -156,41 +174,50 @@ action:
   - choose:
       # --- Motion detected ---
       - conditions:
-          - condition: state
-            entity_id: !input motion_sensors
-            state: "on"
+          - condition: trigger
+            id: motion_on
           - condition: template
             value_template: >
               {% if lux_sensors | length == 0 %}
                 true
               {% else %}
-                {% set values = expand(lux_sensors) | map(attribute='state') | list %}
-                {% set numeric = values | map('float', default=9999) | list %}
-                {{ numeric | min < lux_threshold }}
+                {% set numeric = expand(lux_sensors) | map(attribute='state')
+                   | select('is_number') | map('float') | list %}
+                {{ numeric | length == 0 or numeric | min < lux_threshold }}
               {% endif %}
         sequence:
           - if:
               - condition: template
-                value_template: "{{ adjust_color_temp }}"
+                value_template: "{{ target_lights | length > 0 }}"
             then:
-              - service: light.turn_on
+              - if:
+                  - condition: template
+                    value_template: "{{ adjust_color_temp }}"
+                then:
+                  - service: light.turn_on
+                    target:
+                      entity_id: !input target_lights
+                    data:
+                      brightness_pct: "{{ brightness }}"
+                      color_temp_kelvin: "{{ color_temp_kelvin }}"
+                else:
+                  - service: light.turn_on
+                    target:
+                      entity_id: !input target_lights
+                    data:
+                      brightness_pct: "{{ brightness }}"
+          - if:
+              - condition: template
+                value_template: "{{ target_switches | length > 0 }}"
+            then:
+              - service: switch.turn_on
                 target:
-                  entity_id: !input target_lights
-                data:
-                  brightness_pct: "{{ brightness }}"
-                  color_temp_kelvin: "{{ color_temp_kelvin }}"
-            else:
-              - service: light.turn_on
-                target:
-                  entity_id: !input target_lights
-                data:
-                  brightness_pct: "{{ brightness }}"
-          - service: switch.turn_on
-            target:
-              entity_id: !input target_switches
+                  entity_id: !input target_switches
 
       # --- Motion cleared -> turn off after delay ---
       - conditions:
+          - condition: trigger
+            id: motion_off
           - condition: state
             entity_id: !input motion_sensors
             state: "off"
@@ -200,9 +227,17 @@ action:
           - condition: state
             entity_id: !input motion_sensors
             state: "off"
-          - service: light.turn_off
-            target:
-              entity_id: !input target_lights
-          - service: switch.turn_off
-            target:
-              entity_id: !input target_switches
+          - if:
+              - condition: template
+                value_template: "{{ target_lights | length > 0 }}"
+            then:
+              - service: light.turn_off
+                target:
+                  entity_id: !input target_lights
+          - if:
+              - condition: template
+                value_template: "{{ target_switches | length > 0 }}"
+            then:
+              - service: switch.turn_off
+                target:
+                  entity_id: !input target_switches
