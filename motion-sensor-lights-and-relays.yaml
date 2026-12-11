@@ -238,26 +238,7 @@ action:
                 {{ numeric | length == 0 or numeric | min < lux_threshold }}
               {% endif %}
         sequence:
-          - if:
-              - condition: template
-                value_template: "{{ target_lights | length > 0 }}"
-            then:
-              - if:
-                  - condition: template
-                    value_template: "{{ adjust_color_temp }}"
-                then:
-                  - service: light.turn_on
-                    target:
-                      entity_id: !input target_lights
-                    data:
-                      brightness_pct: "{{ brightness }}"
-                      color_temp_kelvin: "{{ color_temp_kelvin }}"
-                else:
-                  - service: light.turn_on
-                    target:
-                      entity_id: !input target_lights
-                    data:
-                      brightness_pct: "{{ brightness }}"
+          # Switches first: they may power the lights.
           - if:
               - condition: template
                 value_template: "{{ target_switches | length > 0 }}"
@@ -265,6 +246,43 @@ action:
               - service: switch.turn_on
                 target:
                   entity_id: !input target_switches
+          # Many bulbs ignore brightness/colour sent while turning on from off
+          # and restore their previous level, so send the settings twice:
+          # once to turn on, and again once the lights report "on".
+          - if:
+              - condition: template
+                value_template: "{{ target_lights | length > 0 }}"
+            then:
+              - repeat:
+                  count: 2
+                  sequence:
+                    - if:
+                        - condition: template
+                          value_template: "{{ adjust_color_temp }}"
+                      then:
+                        - service: light.turn_on
+                          target:
+                            entity_id: !input target_lights
+                          data:
+                            brightness_pct: "{{ brightness }}"
+                            color_temp_kelvin: "{{ color_temp_kelvin }}"
+                      else:
+                        - service: light.turn_on
+                          target:
+                            entity_id: !input target_lights
+                          data:
+                            brightness_pct: "{{ brightness }}"
+                    - if:
+                        - condition: template
+                          value_template: "{{ repeat.first }}"
+                      then:
+                        - wait_template: >
+                            {{ expand(target_lights) | selectattr('state', 'eq', 'on')
+                               | list | count == expand(target_lights) | count }}
+                          timeout: "00:00:05"
+                          continue_on_timeout: true
+                        - delay:
+                            milliseconds: 500
 
       # --- Motion cleared -> turn off after delay ---
       - conditions:
