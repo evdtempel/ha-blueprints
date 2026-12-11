@@ -246,43 +246,72 @@ action:
               - service: switch.turn_on
                 target:
                   entity_id: !input target_switches
-          # Many bulbs ignore brightness/colour sent while turning on from off
-          # and restore their previous level, so send the settings twice:
-          # once to turn on, and again once the lights report "on".
+          # Zigbee group commands are broadcasts and coordinators can only queue
+          # a few at a time, so send as little as possible: check the actual
+          # bulbs (group members), send only what differs from the target, and
+          # retry once after a pause for bulbs that ignored the first command.
           - if:
               - condition: template
                 value_template: "{{ target_lights | length > 0 }}"
             then:
+              - variables:
+                  members: "{{ expand(target_lights) | map(attribute='entity_id') | list }}"
+                  target_bri: "{{ (brightness | float * 255 / 100) | round(0) | int }}"
               - repeat:
                   count: 2
                   sequence:
+                    - variables:
+                        need_bri: >
+                          {% set ns = namespace(need=false) %}
+                          {% for e in members %}
+                            {% set b = state_attr(e, 'brightness') | int(-999) %}
+                            {% if not is_state(e, 'on') or (b - target_bri | int) | abs > 3 %}
+                              {% set ns.need = true %}
+                            {% endif %}
+                          {% endfor %}
+                          {{ ns.need }}
+                        need_ct: >
+                          {% set ns = namespace(need=false) %}
+                          {% if adjust_color_temp %}
+                            {% for e in members %}
+                              {% if 'color_temp' in (state_attr(e, 'supported_color_modes') or []) %}
+                                {% set ct = state_attr(e, 'color_temp_kelvin') | int(0) %}
+                                {% if not is_state(e, 'on') or (ct - color_temp_kelvin | int) | abs > 50 %}
+                                  {% set ns.need = true %}
+                                {% endif %}
+                              {% endif %}
+                            {% endfor %}
+                          {% endif %}
+                          {{ ns.need }}
+                    - choose:
+                        - conditions: "{{ need_bri and need_ct }}"
+                          sequence:
+                            - service: light.turn_on
+                              target:
+                                entity_id: !input target_lights
+                              data:
+                                brightness_pct: "{{ brightness }}"
+                                color_temp_kelvin: "{{ color_temp_kelvin }}"
+                        - conditions: "{{ need_bri }}"
+                          sequence:
+                            - service: light.turn_on
+                              target:
+                                entity_id: !input target_lights
+                              data:
+                                brightness_pct: "{{ brightness }}"
+                        - conditions: "{{ need_ct }}"
+                          sequence:
+                            - service: light.turn_on
+                              target:
+                                entity_id: !input target_lights
+                              data:
+                                color_temp_kelvin: "{{ color_temp_kelvin }}"
                     - if:
                         - condition: template
-                          value_template: "{{ adjust_color_temp }}"
+                          value_template: "{{ repeat.first and (need_bri or need_ct) }}"
                       then:
-                        - service: light.turn_on
-                          target:
-                            entity_id: !input target_lights
-                          data:
-                            brightness_pct: "{{ brightness }}"
-                            color_temp_kelvin: "{{ color_temp_kelvin }}"
-                      else:
-                        - service: light.turn_on
-                          target:
-                            entity_id: !input target_lights
-                          data:
-                            brightness_pct: "{{ brightness }}"
-                    - if:
-                        - condition: template
-                          value_template: "{{ repeat.first }}"
-                      then:
-                        - wait_template: >
-                            {{ expand(target_lights) | selectattr('state', 'eq', 'on')
-                               | list | count == expand(target_lights) | count }}
-                          timeout: "00:00:05"
-                          continue_on_timeout: true
                         - delay:
-                            milliseconds: 500
+                            seconds: 3
 
       # --- Motion cleared -> turn off after delay ---
       - conditions:
