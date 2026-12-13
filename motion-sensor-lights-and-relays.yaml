@@ -9,6 +9,9 @@ blueprint:
     Optionally the colour temperature follows the brightness within
     a configurable band: the lowest brightness gives the warmest temperature
     (minimum kelvin), full brightness gives the coolest (maximum kelvin).
+    For Zigbee (ZHA) lights that are also switched directly by bound motion
+    sensors, the brightness and colour can be preset while the lights are off,
+    so they come on at the right values without a visible jump.
   domain: automation
   input:
     motion_sensors:
@@ -146,6 +149,19 @@ blueprint:
           unit_of_measurement: K
           mode: slider
 
+    preset_while_off:
+      name: Preset brightness and colour while off (ZHA)
+      description: >
+        While a light is off, send it the current brightness and colour
+        without turning it on ("execute if off"), so that a motion sensor
+        bound directly to the lights turns them on at the right values.
+        Sent when the lights turn off, when Home Assistant starts, and every
+        5 minutes during the evening and morning transitions. Only for ZHA
+        lights on endpoint 1 whose firmware supports "execute if off".
+      default: false
+      selector:
+        boolean:
+
     target_switches:
       name: Switches (optional)
       description: Switches to control (e.g., Sonoff relays)
@@ -168,6 +184,9 @@ blueprint:
 
 mode: restart
 
+trigger_variables:
+  tv_lights: !input target_lights
+
 trigger:
   - platform: state
     entity_id: !input motion_sensors
@@ -177,42 +196,65 @@ trigger:
     entity_id: !input motion_sensors
     to: "off"
     id: motion_off
+  # Preset triggers (only act when "Preset brightness and colour while off" is on)
+  - platform: template
+    value_template: >
+      {{ tv_lights | length > 0 and
+         expand(tv_lights) | selectattr('state', 'eq', 'on') | list | count == 0 }}
+    for:
+      seconds: 3
+    id: lights_off
+  - platform: homeassistant
+    event: start
+    id: preset_start
+  - platform: time_pattern
+    minutes: "/5"
+    id: preset_tick
 
 variables:
   lux_sensors: !input lux_sensors
   lux_threshold: !input lux_threshold
+  motion_sensors: !input motion_sensors
   target_lights: !input target_lights
   target_switches: !input target_switches
+  delay_off: !input delay_off
   night_brightness: !input night_brightness
   day_brightness: !input day_brightness
   evening_start: !input evening_start
   evening_duration: !input evening_duration
   morning_start: !input morning_start
   morning_duration: !input morning_duration
-  # Brightness for the current time of day: fades day -> night during the
-  # evening window and night -> day during the morning window (handles
-  # windows that cross midnight).
-  brightness: >
+  preset_while_off: !input preset_while_off
+  # Brightness for a time of day (minutes since midnight): fades day -> night
+  # during the evening window and night -> day during the morning window
+  # (handles windows that cross midnight). "now" is the current target,
+  # "prev" the target 5 minutes ago (used to skip presets that would not
+  # change anything).
+  fade: >
+    {% macro level_at(m) -%}
+      {%- set es = (evening_start ~ ':0').split(':') -%}
+      {%- set ms = (morning_start ~ ':0').split(':') -%}
+      {%- set since_e = (m - (es[0] | int * 60 + es[1] | int)) % 1440 -%}
+      {%- set since_m = (m - (ms[0] | int * 60 + ms[1] | int)) % 1440 -%}
+      {%- set e_len = evening_duration | float * 60 -%}
+      {%- set m_len = morning_duration | float * 60 -%}
+      {%- set day = day_brightness | float -%}
+      {%- set night = night_brightness | float -%}
+      {%- if since_e < e_len -%}
+        {{ day + (night - day) * since_e / e_len }}
+      {%- elif since_m < m_len -%}
+        {{ night + (day - night) * since_m / m_len }}
+      {%- elif since_e < since_m -%}
+        {{ night }}
+      {%- else -%}
+        {{ day }}
+      {%- endif -%}
+    {%- endmacro %}
     {% set n = now() %}
     {% set m = n.hour * 60 + n.minute + n.second / 60 %}
-    {% set es = (evening_start ~ ':0').split(':') %}
-    {% set ms = (morning_start ~ ':0').split(':') %}
-    {% set since_e = (m - (es[0] | int * 60 + es[1] | int)) % 1440 %}
-    {% set since_m = (m - (ms[0] | int * 60 + ms[1] | int)) % 1440 %}
-    {% set e_len = evening_duration | float * 60 %}
-    {% set m_len = morning_duration | float * 60 %}
-    {% set day = day_brightness | float %}
-    {% set night = night_brightness | float %}
-    {% if since_e < e_len %}
-      {% set b = day + (night - day) * since_e / e_len %}
-    {% elif since_m < m_len %}
-      {% set b = night + (day - night) * since_m / m_len %}
-    {% elif since_e < since_m %}
-      {% set b = night %}
-    {% else %}
-      {% set b = day %}
-    {% endif %}
-    {{ b | round(0) | int }}
+    {{ {'now': level_at(m) | float | round(0) | int,
+        'prev': level_at((m - 5) % 1440) | float | round(0) | int} }}
+  brightness: "{{ fade.now }}"
   adjust_color_temp: !input adjust_color_temp
   min_color_temp: !input min_color_temp
   max_color_temp: !input max_color_temp
@@ -221,6 +263,9 @@ variables:
     {% set hi = [min_color_temp, max_color_temp] | max | float %}
     {% set b = [[brightness | float, 1] | max, 100] | min %}
     {{ (lo + (hi - lo) * (b - 1) / 99) | round(0) | int }}
+  # Individual bulbs (group members are expanded).
+  members: "{{ expand(target_lights) | map(attribute='entity_id') | list }}"
+  target_bri: "{{ (brightness | float * 255 / 100) | round(0) | int }}"
 
 action:
   - choose:
@@ -254,9 +299,6 @@ action:
               - condition: template
                 value_template: "{{ target_lights | length > 0 }}"
             then:
-              - variables:
-                  members: "{{ expand(target_lights) | map(attribute='entity_id') | list }}"
-                  target_bri: "{{ (brightness | float * 255 / 100) | round(0) | int }}"
               - repeat:
                   count: 2
                   sequence:
@@ -313,30 +355,111 @@ action:
                         - delay:
                             seconds: 3
 
-      # --- Motion cleared -> turn off after delay ---
+      # --- Preset brightness/colour on bulbs that are off ---
+      # Sent per bulb (unicast, no broadcast) with "execute if off"
+      # (options_mask/options_override bit 0), so the bulb stores the values
+      # without turning on. A bound motion sensor then turns it on at these
+      # values. On the 5-minute tick, only sent while the target is changing.
       - conditions:
-          - condition: trigger
-            id: motion_off
-          - condition: state
-            entity_id: !input motion_sensors
-            state: "off"
+          - condition: template
+            value_template: >
+              {{ preset_while_off and target_lights | length > 0 and
+                 (trigger.id in ['lights_off', 'preset_start'] or
+                  (trigger.id == 'preset_tick' and fade.now != fade.prev)) }}
         sequence:
-          - delay:
-              seconds: !input delay_off
-          - condition: state
-            entity_id: !input motion_sensors
-            state: "off"
-          - if:
-              - condition: template
-                value_template: "{{ target_lights | length > 0 }}"
-            then:
-              - service: light.turn_off
-                target:
-                  entity_id: !input target_lights
-          - if:
-              - condition: template
-                value_template: "{{ target_switches | length > 0 }}"
-            then:
-              - service: switch.turn_off
-                target:
-                  entity_id: !input target_switches
+          - variables:
+              preset_targets: >
+                {% set ns = namespace(l=[]) %}
+                {% for e in members if is_state(e, 'off') %}
+                  {% set dev = device_id(e) %}
+                  {% if dev %}
+                    {% for id in device_attr(dev, 'identifiers') if id[0] == 'zha' %}
+                      {% set ns.l = ns.l + [{
+                          'ieee': id[1],
+                          'ct': 'color_temp' in (state_attr(e, 'supported_color_modes') or [])
+                        }] %}
+                    {% endfor %}
+                  {% endif %}
+                {% endfor %}
+                {{ ns.l }}
+              preset_level: "{{ [[(brightness | float * 254 / 100) | round(0) | int, 1] | max, 254] | min }}"
+              preset_mireds: "{{ (1000000 / color_temp_kelvin | float) | round(0) | int }}"
+          - repeat:
+              for_each: "{{ preset_targets }}"
+              sequence:
+                - service: zha.issue_zigbee_cluster_command
+                  continue_on_error: true
+                  data:
+                    ieee: "{{ repeat.item.ieee }}"
+                    endpoint_id: 1
+                    cluster_id: 8
+                    cluster_type: in
+                    command: 0
+                    command_type: server
+                    params:
+                      level: "{{ preset_level }}"
+                      transition_time: 0
+                      options_mask: 1
+                      options_override: 1
+                - if:
+                    - condition: template
+                      value_template: "{{ adjust_color_temp and repeat.item.ct }}"
+                  then:
+                    - service: zha.issue_zigbee_cluster_command
+                      continue_on_error: true
+                      data:
+                        ieee: "{{ repeat.item.ieee }}"
+                        endpoint_id: 1
+                        cluster_id: 768
+                        cluster_type: in
+                        command: 10
+                        command_type: server
+                        params:
+                          color_temp_mireds: "{{ preset_mireds }}"
+                          transition_time: 0
+                          options_mask: 1
+                          options_override: 1
+
+  # --- Turn off once all motion has cleared ---
+  # The remaining time is counted from when the last motion sensor cleared,
+  # so when this automation is restarted (mode: restart, e.g. by a preset
+  # trigger) while the off timer is running, the timer resumes instead of
+  # being lost. Other triggers only resume a timer that is still running, so
+  # lights switched on by hand long after motion cleared are left alone.
+  - variables:
+      off_remaining: >
+        {% set cleared = expand(motion_sensors) | map(attribute='last_changed')
+           | map('as_timestamp') | max %}
+        {{ (delay_off | float - (as_timestamp(now()) - cleared)) | round(0) | int }}
+  - if:
+      - condition: template
+        value_template: >
+          {{ trigger.id == 'motion_off' or
+             (trigger.id != 'motion_on' and off_remaining > 0) }}
+      - condition: state
+        entity_id: !input motion_sensors
+        state: "off"
+      - condition: template
+        value_template: >
+          {{ expand(target_lights) | selectattr('state', 'eq', 'on') | list | count > 0
+             or expand(target_switches) | selectattr('state', 'eq', 'on') | list | count > 0 }}
+    then:
+      - delay:
+          seconds: "{{ [off_remaining, 0] | max }}"
+      - condition: state
+        entity_id: !input motion_sensors
+        state: "off"
+      - if:
+          - condition: template
+            value_template: "{{ target_lights | length > 0 }}"
+        then:
+          - service: light.turn_off
+            target:
+              entity_id: !input target_lights
+      - if:
+          - condition: template
+            value_template: "{{ target_switches | length > 0 }}"
+        then:
+          - service: switch.turn_off
+            target:
+              entity_id: !input target_switches
