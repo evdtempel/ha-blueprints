@@ -33,7 +33,10 @@ blueprint:
 
     lux_threshold:
       name: Lux threshold
-      description: Maximum lux level at which lights should turn on
+      description: >
+        Maximum lux level at which lights should turn on. At or above it the
+        lights stay off; with "Preset brightness and colour while off" on,
+        lights that are off are preset to 1% instead.
       default: 50
       selector:
         number:
@@ -155,9 +158,13 @@ blueprint:
         While a light is off, send it the current brightness and colour
         without turning it on ("execute if off"), so that a motion sensor
         bound directly to the lights turns them on at the right values.
-        Sent when the lights turn off, when Home Assistant starts, and every
-        5 minutes during the evening and morning transitions. Only for ZHA
-        lights on endpoint 1 whose firmware supports "execute if off".
+        While the lux sensors read at or above the lux threshold, the
+        preset is 1% brightness (and the warmest colour), so a bound sensor
+        that turns the lights on in daylight only turns them on dimly.
+        Sent when the lights turn off, when Home Assistant starts, when the
+        light level crosses the lux threshold, and every 5 minutes during
+        the evening and morning transitions. Only for ZHA lights on
+        endpoint 1 whose firmware supports "execute if off".
       default: false
       selector:
         boolean:
@@ -186,6 +193,9 @@ mode: restart
 
 trigger_variables:
   tv_lights: !input target_lights
+  tv_lux_sensors: !input lux_sensors
+  tv_lux_threshold: !input lux_threshold
+  tv_preset: !input preset_while_off
 
 trigger:
   - platform: state
@@ -210,6 +220,25 @@ trigger:
   - platform: time_pattern
     minutes: "/5"
     id: preset_tick
+  # Light level crossed the lux threshold (same test as "lux_bright" below).
+  - platform: template
+    value_template: >
+      {% set numeric = expand(tv_lux_sensors) | map(attribute='state')
+         | select('is_number') | map('float') | list %}
+      {{ tv_preset and tv_lights | length > 0 and
+         numeric | length > 0 and numeric | min >= tv_lux_threshold }}
+    for:
+      seconds: 10
+    id: preset_lux
+  - platform: template
+    value_template: >
+      {% set numeric = expand(tv_lux_sensors) | map(attribute='state')
+         | select('is_number') | map('float') | list %}
+      {{ tv_preset and tv_lights | length > 0 and
+         numeric | length > 0 and numeric | min < tv_lux_threshold }}
+    for:
+      seconds: 10
+    id: preset_lux
 
 variables:
   lux_sensors: !input lux_sensors
@@ -225,6 +254,12 @@ variables:
   morning_start: !input morning_start
   morning_duration: !input morning_duration
   preset_while_off: !input preset_while_off
+  # True when every lux sensor that reports a number is at or above the
+  # threshold. No sensors, or none reporting a number, counts as dark.
+  lux_bright: >
+    {% set numeric = expand(lux_sensors) | map(attribute='state')
+       | select('is_number') | map('float') | list %}
+    {{ numeric | length > 0 and numeric | min >= lux_threshold }}
   # Brightness for a time of day (minutes since midnight): fades day -> night
   # during the evening window and night -> day during the morning window
   # (handles windows that cross midnight). "now" is the current target,
@@ -274,14 +309,7 @@ action:
           - condition: trigger
             id: motion_on
           - condition: template
-            value_template: >
-              {% if lux_sensors | length == 0 %}
-                true
-              {% else %}
-                {% set numeric = expand(lux_sensors) | map(attribute='state')
-                   | select('is_number') | map('float') | list %}
-                {{ numeric | length == 0 or numeric | min < lux_threshold }}
-              {% endif %}
+            value_template: "{{ not lux_bright }}"
         sequence:
           # Switches first: they may power the lights.
           - if:
@@ -360,12 +388,14 @@ action:
       # (options_mask/options_override bit 0), so the bulb stores the values
       # without turning on. A bound motion sensor then turns it on at these
       # values. On the 5-minute tick, only sent while the target is changing.
+      # While it is bright (lux at or above the threshold) the preset is 1%.
       - conditions:
           - condition: template
             value_template: >
               {{ preset_while_off and target_lights | length > 0 and
-                 (trigger.id in ['lights_off', 'preset_start'] or
-                  (trigger.id == 'preset_tick' and fade.now != fade.prev)) }}
+                 (trigger.id in ['lights_off', 'preset_start', 'preset_lux'] or
+                  (trigger.id == 'preset_tick' and not lux_bright
+                   and fade.now != fade.prev)) }}
         sequence:
           - variables:
               preset_targets: >
@@ -382,8 +412,13 @@ action:
                   {% endif %}
                 {% endfor %}
                 {{ ns.l }}
-              preset_level: "{{ [[(brightness | float * 254 / 100) | round(0) | int, 1] | max, 254] | min }}"
-              preset_mireds: "{{ (1000000 / color_temp_kelvin | float) | round(0) | int }}"
+              preset_pct: "{{ 1 if lux_bright else brightness | float }}"
+              preset_level: "{{ [[(preset_pct | float * 254 / 100) | round(0) | int, 1] | max, 254] | min }}"
+              preset_mireds: >
+                {% set lo = [min_color_temp, max_color_temp] | min | float %}
+                {% set hi = [min_color_temp, max_color_temp] | max | float %}
+                {% set b = [[preset_pct | float, 1] | max, 100] | min %}
+                {{ (1000000 / (lo + (hi - lo) * (b - 1) / 99)) | round(0) | int }}
           - repeat:
               for_each: "{{ preset_targets }}"
               sequence:
