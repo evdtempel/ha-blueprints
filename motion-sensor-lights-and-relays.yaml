@@ -7,8 +7,9 @@ blueprint:
     Brightness fades gradually from the day level to the night level over a
     configurable evening window, and back over a morning window.
     Optionally the colour temperature follows the brightness within
-    a configurable band: the lowest brightness gives the warmest temperature
-    (minimum kelvin), full brightness gives the coolest (maximum kelvin).
+    a configurable band: night brightness (or lower) gives the warmest
+    temperature (minimum kelvin), day brightness gives the coolest (maximum
+    kelvin).
     For Zigbee (ZHA) lights that are also switched directly by bound motion
     sensors, the brightness and colour can be preset while the lights are off,
     so they come on at the right values without a visible jump.
@@ -122,8 +123,9 @@ blueprint:
       name: Adjust colour temperature with brightness
       description: >
         Set the colour temperature based on the brightness, scaled linearly
-        between the minimum (at 1% brightness) and maximum (at 100% brightness)
-        colour temperature below.
+        between the minimum (at night brightness or lower) and maximum (at day
+        brightness) colour temperature below. Bulbs that cannot reach a
+        temperature get the nearest one they support.
       default: false
       selector:
         boolean:
@@ -293,11 +295,15 @@ variables:
   adjust_color_temp: !input adjust_color_temp
   min_color_temp: !input min_color_temp
   max_color_temp: !input max_color_temp
+  # Warmest at night brightness (or lower), coolest at day brightness.
   color_temp_kelvin: >
     {% set lo = [min_color_temp, max_color_temp] | min | float %}
     {% set hi = [min_color_temp, max_color_temp] | max | float %}
-    {% set b = [[brightness | float, 1] | max, 100] | min %}
-    {{ (lo + (hi - lo) * (b - 1) / 99) | round(0) | int }}
+    {% set bl = [night_brightness, day_brightness] | min | float %}
+    {% set bh = [night_brightness, day_brightness] | max | float %}
+    {% set f = 1 if bh == bl else (brightness | float - bl) / (bh - bl) %}
+    {% set f = [[f, 0] | max, 1] | min %}
+    {{ (lo + (hi - lo) * f) | round(0) | int }}
   # Individual bulbs (group members are expanded).
   members: "{{ expand(target_lights) | map(attribute='entity_id') | list }}"
   target_bri: "{{ (brightness | float * 255 / 100) | round(0) | int }}"
@@ -346,7 +352,10 @@ action:
                             {% for e in members %}
                               {% if 'color_temp' in (state_attr(e, 'supported_color_modes') or []) %}
                                 {% set ct = state_attr(e, 'color_temp_kelvin') | int(0) %}
-                                {% if not is_state(e, 'on') or (ct - color_temp_kelvin | int) | abs > 50 %}
+                                {% set want = [[color_temp_kelvin | int,
+                                     state_attr(e, 'min_color_temp_kelvin') | int(0)] | max,
+                                     state_attr(e, 'max_color_temp_kelvin') | int(99999)] | min %}
+                                {% if not is_state(e, 'on') or (ct - want) | abs > 50 %}
                                   {% set ns.need = true %}
                                 {% endif %}
                               {% endif %}
@@ -406,7 +415,9 @@ action:
                     {% for id in device_attr(dev, 'identifiers') if id[0] == 'zha' %}
                       {% set ns.l = ns.l + [{
                           'ieee': id[1],
-                          'ct': 'color_temp' in (state_attr(e, 'supported_color_modes') or [])
+                          'ct': 'color_temp' in (state_attr(e, 'supported_color_modes') or []),
+                          'min_k': state_attr(e, 'min_color_temp_kelvin') | int(0),
+                          'max_k': state_attr(e, 'max_color_temp_kelvin') | int(0)
                         }] %}
                     {% endfor %}
                   {% endif %}
@@ -414,11 +425,10 @@ action:
                 {{ ns.l }}
               preset_pct: "{{ 1 if lux_bright else brightness | float }}"
               preset_level: "{{ [[(preset_pct | float * 254 / 100) | round(0) | int, 1] | max, 254] | min }}"
-              preset_mireds: >
-                {% set lo = [min_color_temp, max_color_temp] | min | float %}
-                {% set hi = [min_color_temp, max_color_temp] | max | float %}
-                {% set b = [[preset_pct | float, 1] | max, 100] | min %}
-                {{ (1000000 / (lo + (hi - lo) * (b - 1) / 99)) | round(0) | int }}
+              # 1% (bright) is below night brightness, so it is the warmest.
+              preset_kelvin: >
+                {{ [min_color_temp, max_color_temp] | min if lux_bright
+                   else color_temp_kelvin }}
           - repeat:
               for_each: "{{ preset_targets }}"
               sequence:
@@ -450,7 +460,17 @@ action:
                         command: 10
                         command_type: server
                         params:
-                          color_temp_mireds: "{{ preset_mireds }}"
+                          # Kept within the bulb's own range: bulbs may
+                          # reject a value they cannot reach.
+                          color_temp_mireds: >
+                            {% set m = (1000000 / preset_kelvin | float) | round(0) | int %}
+                            {% if repeat.item.max_k > 0 %}
+                              {% set m = [m, (1000000 / repeat.item.max_k) | round(0, 'ceil') | int] | max %}
+                            {% endif %}
+                            {% if repeat.item.min_k > 0 %}
+                              {% set m = [m, (1000000 / repeat.item.min_k) | round(0, 'floor') | int] | min %}
+                            {% endif %}
+                            {{ m }}
                           transition_time: 0
                           options_mask: 1
                           options_override: 1
